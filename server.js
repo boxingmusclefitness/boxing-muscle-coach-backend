@@ -4,12 +4,18 @@ const cors       = require("cors");
 const fs         = require("fs");
 const path       = require("path");
 const nodemailer = require("nodemailer");
+const multer     = require("multer");
 
-const app  = express();
-const PORT = process.env.PORT || 3000;
+const store            = require("./db");
+const { extractLead }  = require("./jotform");
+
+const app    = express();
+const PORT   = process.env.PORT || 3000;
+const upload = multer();
 
 app.use(cors({ origin: "*" }));
-app.use(express.json());
+app.use(express.json({ limit: "2mb" }));
+app.use(express.urlencoded({ extended: true, limit: "2mb" }));
 
 // ── EMAIL ─────────────────────────────────────────────────────────────────────
 async function sendLeadEmail(lead) {
@@ -123,6 +129,135 @@ app.get("/api/leads", (req, res) => {
   if (req.query.key !== process.env.ADMIN_KEY)
     return res.status(401).json({ error: "Unauthorized" });
   res.json(readLeads());
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+//  COACH CLIENT MANAGER
+// ════════════════════════════════════════════════════════════════════════════
+
+// All /api/coach/* routes require the coach password, sent as the
+// `x-coach-key` header (the app stores it after login).
+function coachAuth(req, res, next) {
+  const pass = process.env.COACH_PASSWORD;
+  if (!pass) {
+    return res.status(503).json({ error: "COACH_PASSWORD not configured on the server." });
+  }
+  const key = req.get("x-coach-key") || req.query.key;
+  if (key !== pass) return res.status(401).json({ error: "Wrong password." });
+  next();
+}
+
+// Login: verify the password so the app can store it.
+app.post("/api/coach/login", (req, res) => {
+  const pass = process.env.COACH_PASSWORD;
+  if (!pass) return res.status(503).json({ error: "COACH_PASSWORD not configured on the server." });
+  if ((req.body && req.body.password) !== pass) return res.status(401).json({ error: "Wrong password." });
+  res.json({ ok: true });
+});
+
+// Dashboard stats
+app.get("/api/coach/stats", coachAuth, (req, res) => res.json(store.stats()));
+
+// Clients
+app.get("/api/coach/clients", coachAuth, (req, res) => {
+  res.json(store.listClients({ includeArchived: req.query.archived === "1" }));
+});
+
+app.post("/api/coach/clients", coachAuth, (req, res) => {
+  const { name, email, phone, notes } = req.body || {};
+  if (!name || !name.trim()) return res.status(400).json({ error: "Name required." });
+  res.json(store.createClient({ name: name.trim(), email, phone, notes }));
+});
+
+app.get("/api/coach/clients/:id", coachAuth, (req, res) => {
+  const c = store.getClientWithTransactions(req.params.id);
+  if (!c) return res.status(404).json({ error: "Not found." });
+  res.json(c);
+});
+
+app.patch("/api/coach/clients/:id", coachAuth, (req, res) => {
+  const c = store.updateClient(req.params.id, req.body || {});
+  if (!c) return res.status(404).json({ error: "Not found." });
+  res.json(c);
+});
+
+// Add a payment (euros)
+app.post("/api/coach/clients/:id/payment", coachAuth, (req, res) => {
+  const { amount, service, note } = req.body || {};
+  if (amount == null || isNaN(Number(amount)))
+    return res.status(400).json({ error: "Valid amount required." });
+  res.json(store.addPayment(req.params.id, { amount: Number(amount), service, note }));
+});
+
+// Adjust sessions done (+1, -1, or any integer delta)
+app.post("/api/coach/clients/:id/session", coachAuth, (req, res) => {
+  const { delta, note } = req.body || {};
+  const d = delta == null ? 1 : Math.trunc(Number(delta));
+  if (isNaN(d) || d === 0) return res.status(400).json({ error: "Non-zero integer delta required." });
+  res.json(store.addSession(req.params.id, { delta: d, note }));
+});
+
+// Undo a single ledger entry
+app.delete("/api/coach/transactions/:id", coachAuth, (req, res) => {
+  const c = store.deleteTransaction(req.params.id);
+  if (!c) return res.status(404).json({ error: "Not found." });
+  res.json(c);
+});
+
+// Recent JotForm submissions (for auditing / debugging field mapping)
+app.get("/api/coach/submissions", coachAuth, (req, res) => res.json(store.listSubmissions()));
+
+// ── JOTFORM WEBHOOK ───────────────────────────────────────────────────────────
+// Point your JotForm webhook here:
+//   https://<your-backend>/api/jotform/webhook?key=YOUR_JOTFORM_SECRET
+// It creates/updates the client and logs a payment for the booked service.
+app.post("/api/jotform/webhook", upload.any(), (req, res) => {
+  if (process.env.JOTFORM_SECRET && req.query.key !== process.env.JOTFORM_SECRET) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+  try {
+    const body = req.body || {};
+    const lead = extractLead(body);
+    store.saveSubmission(body, { matched: false }); // always keep the raw copy
+
+    // Find existing client by email/phone, else create a new one.
+    let client = store.findClientByContact({ email: lead.email, phone: lead.phone });
+    if (!client) {
+      client = store.createClient({
+        name:  lead.name,
+        email: lead.email,
+        phone: lead.phone,
+        notes: lead.appointment ? `First booking: ${lead.appointment}` : "",
+      });
+    }
+
+    const noteParts = ["Booked via JotForm"];
+    if (lead.appointment) noteParts.push(lead.appointment);
+    const note = noteParts.join(" · ");
+
+    // Log the payment if an amount came through.
+    if (lead.amount > 0) {
+      store.addPayment(client.id, {
+        amount:  lead.amount,
+        service: lead.service || "Booking",
+        note,
+        source:  "jotform",
+      });
+    }
+    // Credit one session for the booking.
+    store.addSession(client.id, {
+      delta:  1,
+      note:   lead.service ? `${lead.service} — ${note}` : note,
+      source: "jotform",
+    });
+
+    console.log(`[JOTFORM] Booking logged: ${lead.name} €${lead.amount} ${lead.service}`);
+    res.json({ success: true });
+  } catch (err) {
+    console.error("[JOTFORM] Failed:", err);
+    // Still 200 so JotForm doesn't retry forever; raw copy is already saved.
+    res.status(200).json({ success: false, error: err.message });
+  }
 });
 
 app.listen(PORT, () => console.log(`Boxing Muscle API running on port ${PORT}`));
